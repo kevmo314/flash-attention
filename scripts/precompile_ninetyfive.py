@@ -57,8 +57,9 @@ CONFIGS = {
 # The architectures ninetyfive runs FA4 on whose kernels are precompiled, each with the SM
 # count of one of its GPUs (FLASH_ATTENTION_NUM_SMS; none of these kernels depends on it).
 # Hopper: everything that needs gradients, and attention without a KV cache; the rest of its
-# inference is FA3. Blackwell (sm_100a and later), where every attention call is FA4, is not
-# here yet: its forward kernels are also picked by the GPU's SM count and the request's sizes.
+# inference is FA3, unless FA4 is forced (FLASH_ATTENTION=4, or a test's backend), which is
+# here too. Blackwell (sm_100a and later), where every attention call is FA4, is not here yet:
+# its forward kernels are also picked by the GPU's SM count and the request's sizes.
 ARCHS = {"sm_90a": 132}
 
 # Tokens in a call, around the backward's tiles (64 or 128 rows of queries, 48 or 128 of keys,
@@ -68,6 +69,8 @@ LENGTHS = (40, 60, 100, 300)
 # Sequences in a call: few, and more than interface.py's BIN_BATCH_SEARCH_THRESH, from where
 # the schedulers look a tile's sequence up in a table that kernels of its own build.
 SEQUENCES = (3, 300)
+# Positions in a page of keys (ninetyfive's BEAM_PAGE).
+PAGE = 64
 
 
 def calls(config):
@@ -88,14 +91,89 @@ def calls(config):
         out.grad_fn.apply(torch.empty_like(out), None)
 
     for length in LENGTHS:
-        # Packed sequences (training batches): flash_attn_varlen_func's cu_seqlens branch,
-        # which is FA4 only when a gradient is needed.
+        # Packed sequences: flash_attn_varlen_func's cu_seqlens branch, training batches and,
+        # with FA4 forced, inference.
         for sequences in SEQUENCES:
             if sequences > length:
                 continue
-            q, k, v = qkv(length, grad=True)
+            for grad in (False, True):
+                q, k, v = qkv(length, grad=grad)
+                cu_seqlens = torch.empty(sequences + 1, dtype=torch.int32, device="cuda")
+                out, _ = flash_attn_varlen_func(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=cu_seqlens,
+                    cu_seqlens_k=cu_seqlens,
+                    max_seqlen_q=length,
+                    max_seqlen_k=length,
+                    causal=True,
+                    deterministic=True,
+                )
+                if grad:
+                    backward(out)
+        # Batched sequences with no KV cache: scoring without one, and training.
+        for keys in {length, LENGTHS[-1]}:
+            for causal in (True, False):
+                for grad in (False, True):
+                    q, _, _ = qkv(1, length, grad=grad)
+                    _, k, v = qkv(1, keys, grad=grad)
+                    out, _ = flash_attn_func(
+                        q,
+                        k,
+                        v,
+                        softmax_scale=None,
+                        causal=causal,
+                        window_size=(None, None),
+                        softcap=0.0,
+                        deterministic=True,
+                        return_lse=False,
+                    )
+                    if grad:
+                        backward(out)
+        # Keys of which each sequence uses its first seqused_k: training and, with FA4 forced,
+        # attention over a KV cache.
+        for sequences in SEQUENCES:
+            for keys in {length, LENGTHS[-1]}:
+                for grad in (False, True):
+                    q, _, _ = qkv(sequences, length, grad=grad)
+                    _, k, v = qkv(sequences, keys, grad=grad)
+                    out, _ = flash_attn_varlen_func(
+                        q,
+                        k,
+                        v,
+                        max_seqlen_q=length,
+                        max_seqlen_k=keys,
+                        seqused_k=torch.empty(sequences, dtype=torch.int32, device="cuda"),
+                        softmax_scale=None,
+                        causal=True,
+                        window_size=(None, None),
+                        softcap=0.0,
+                        deterministic=True,
+                    )
+                    if grad:
+                        backward(out)
+        # With FA4 forced, flash_attn_after_prefix: packed sequences attend to the first
+        # seqused_k keys of one cached prefix, in one split, and within themselves.
+        q, _, _ = qkv(1, length, grad=False)
+        _, k, v = qkv(1, LENGTHS[-1], grad=False)
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            max_seqlen_q=length,
+            max_seqlen_k=LENGTHS[-1],
+            seqused_k=torch.empty(1, dtype=torch.int32, device="cuda"),
+            causal=False,
+            num_splits=1,
+            return_lse=True,
+        )
+        for sequences in SEQUENCES:
+            if sequences > length:
+                continue
+            q, k, v = qkv(length, grad=False)
             cu_seqlens = torch.empty(sequences + 1, dtype=torch.int32, device="cuda")
-            out, _ = flash_attn_varlen_func(
+            flash_attn_varlen_func(
                 q,
                 k,
                 v,
@@ -104,44 +182,22 @@ def calls(config):
                 max_seqlen_q=length,
                 max_seqlen_k=length,
                 causal=True,
-                deterministic=True,
+                return_lse=True,
             )
-            backward(out)
-        for grad in (False, True):
-            # Batched sequences with no KV cache: scoring without one, and training.
-            q, k, v = qkv(1, length, grad=grad)
-            out, _ = flash_attn_func(
-                q,
-                k,
-                v,
-                softmax_scale=None,
-                causal=True,
-                window_size=(None, None),
-                softcap=0.0,
-                deterministic=True,
-                return_lse=False,
-            )
-            if grad:
-                backward(out)
-        # Training against keys of which each sequence uses its first seqused_k.
-        for sequences in SEQUENCES:
-            for keys in {length, LENGTHS[-1]}:
-                q, _, _ = qkv(sequences, length, grad=True)
-                _, k, v = qkv(sequences, keys, grad=True)
-                out, _ = flash_attn_varlen_func(
-                    q,
-                    k,
-                    v,
-                    max_seqlen_q=length,
-                    max_seqlen_k=keys,
-                    seqused_k=torch.empty(sequences, dtype=torch.int32, device="cuda"),
-                    softmax_scale=None,
-                    causal=True,
-                    window_size=(None, None),
-                    softcap=0.0,
-                    deterministic=True,
-                )
-                backward(out)
+    # With FA4 forced, flash_attn_paged: a decode step over pages of keys (BEAM_PAGE positions
+    # each), which beams share.
+    for sequences in SEQUENCES:
+        q, _, _ = qkv(sequences, 1, grad=False)
+        _, k, v = qkv(LENGTHS[-1], PAGE, grad=False)
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            max_seqlen_q=1,
+            seqused_k=torch.empty(sequences, dtype=torch.int32, device="cuda"),
+            page_table=torch.empty(sequences, 8, dtype=torch.int32, device="cuda"),
+            causal=True,
+        )
 
 
 def kernels():
