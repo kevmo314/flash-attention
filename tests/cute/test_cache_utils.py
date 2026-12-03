@@ -184,3 +184,67 @@ def test_retry_on_oom_preserves_persistent_cache(tmp_path, monkeypatch):
     assert run() == "retried"
     assert calls == 2
     assert [entry.read_bytes() for entry in disk_entries] == [b"cached kernel"] * 2
+
+
+@pytest.fixture
+def precompiled(tmp_path, monkeypatch):
+    """A package directory of precompiled kernels for this process's architecture and
+    sources, holding the fwd cache's kernel for ("shipped",)."""
+    arch = cache_utils.BaseDSL._get_dsl().envar.arch
+    path = tmp_path / arch / cache_utils._compute_source_fingerprint()
+    (path / "fwd").mkdir(parents=True)
+    (path / "fwd" / f"{cache_utils._key_to_hash(('shipped',))}.o").write_bytes(b"object")
+    monkeypatch.setattr(cache_utils, "PRECOMPILED_DIR", tmp_path)
+    monkeypatch.setattr(
+        cache_utils.cute.runtime,
+        "load_module",
+        lambda path, **_kwargs: SimpleNamespace(func=f"loaded {path}"),
+    )
+    cache_utils._precompiled_path.cache_clear()
+    yield path
+    cache_utils._precompiled_path.cache_clear()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_precompiled_kernel_is_loaded_instead_of_compiled(precompiled, tmp_path, persistent):
+    """A kernel the package ships is a hit in a cache of either kind, with nothing written
+    beside it (an installed package may be read-only)."""
+    cache = (
+        cache_utils.JITPersistentCache(tmp_path / "storage", "fwd")
+        if persistent
+        else cache_utils.JITCache("fwd")
+    )
+    assert ("shipped",) in cache
+    assert cache[("shipped",)].startswith("loaded ")
+    assert cache.get(("shipped",)) is cache[("shipped",)]
+    assert [p.name for p in (precompiled / "fwd").iterdir()] == [
+        f"{cache_utils._key_to_hash(('shipped',))}.o"
+    ]
+    # One it does not ship is compiled as before.
+    assert ("other",) not in cache
+    assert cache.get(("other",)) is None
+    # A cache of another name has kernels of its own.
+    assert ("shipped",) not in cache_utils.JITCache("bwd")
+
+
+def test_precompiled_only_raises_for_a_kernel_that_is_not_shipped(precompiled, monkeypatch):
+    monkeypatch.setattr(cache_utils, "PRECOMPILED_ONLY", True)
+    cache = cache_utils.JITCache("fwd")
+    assert ("shipped",) in cache
+    for lookup in (cache.get, cache.__contains__, cache.__getitem__):
+        with pytest.raises(RuntimeError, match="fwd kernel is not precompiled for sm_"):
+            lookup(("other",))
+
+
+def test_precompiled_only_compiles_on_an_architecture_with_no_shipped_kernels(
+    precompiled, monkeypatch
+):
+    """The package ships kernels, but none for this architecture (or these sources): say so
+    and compile."""
+    monkeypatch.setattr(cache_utils, "PRECOMPILED_ONLY", True)
+    monkeypatch.setattr(cache_utils, "_compute_source_fingerprint", lambda: "other-sources")
+    cache_utils._precompiled_path.cache_clear()
+    cache = cache_utils.JITCache("fwd")
+    with pytest.warns(UserWarning, match="ships no precompiled kernels for sm_"):
+        assert ("shipped",) not in cache
+    assert cache.get(("other",)) is None

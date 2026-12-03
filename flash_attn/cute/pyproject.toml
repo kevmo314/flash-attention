@@ -47,6 +47,11 @@ Repository = "https://github.com/Dao-AILab/flash-attention"
 packages = ["flash_attn.cute"]
 package-dir = {"flash_attn.cute" = "."}
 
+# Kernels compiled ahead of time by scripts/precompile_ninetyfive.py (cache_utils.py's
+# PRECOMPILED_DIR): <target arch>/<source fingerprint>/<cache name>/<key hash>.o.
+[tool.setuptools.package-data]
+"flash_attn.cute" = ["precompiled/*/*/*/*.o"]
+
 [tool.setuptools_scm]
 root = "../.."
 tag_regex = "^fa4-v(?P<version>.+)$"

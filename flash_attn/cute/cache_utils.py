@@ -17,7 +17,7 @@ import ctypes
 import cutlass
 import cutlass.cute as cute
 import tvm_ffi
-from cutlass.cutlass_dsl import JitCompiledFunction
+from cutlass.cutlass_dsl import BaseDSL, JitCompiledFunction
 from flash_attn.cute.fa_logging import fa_log
 
 # Pre-load cute DSL runtime libraries with RTLD_GLOBAL so that their symbols
@@ -38,6 +38,17 @@ CUTE_DSL_CACHE_ENABLED: bool = os.getenv("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED
 # Customize cache dir via `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR`, default is
 # `/tmp/${USER}/flash_attention_cute_dsl_cache``
 CUTE_DSL_CACHE_DIR: str | None = os.getenv("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", None)
+
+
+# Kernels compiled ahead of time and shipped in the package (scripts/precompile_ninetyfive.py),
+# under precompiled/<target arch>/<source fingerprint>/<cache name>/<key hash>.o: what the
+# persistent cache writes with FLASH_ATTENTION_CUTE_DSL_CACHE_DIR=precompiled/<target arch>. A
+# cache loads its kernels from there before it compiles them.
+PRECOMPILED_DIR: Path = Path(__file__).resolve().parent / "precompiled"
+
+# FLASH_ATTENTION_PRECOMPILED_ONLY=1: on an architecture the package ships precompiled kernels
+# for, raise for a kernel that is not among them instead of compiling it.
+PRECOMPILED_ONLY: bool = os.getenv("FLASH_ATTENTION_PRECOMPILED_ONLY", "0") == "1"
 
 
 _cache_warning_issued = False
@@ -90,6 +101,11 @@ def _compute_source_fingerprint() -> str:
         h.update(content)
 
     return h.hexdigest()
+
+
+def _key_to_hash(key: CompileKeyType) -> str:
+    """A compile key's file name, in the persistent cache and among the precompiled kernels."""
+    return hashlib.sha256(pickle.dumps(key)).hexdigest()
 
 
 class FileLock:
@@ -160,26 +176,73 @@ class FileLock:
             self._fd = None
 
 
+@lru_cache(maxsize=1)
+def _precompiled_path() -> Path | None:
+    """Where the package ships this process's kernels (its target architecture and source
+    fingerprint), or None if it ships none for them."""
+    if not PRECOMPILED_DIR.is_dir():
+        return None
+    arch = BaseDSL._get_dsl().envar.arch
+    path = PRECOMPILED_DIR / arch / _compute_source_fingerprint()
+    if not path.is_dir():
+        if PRECOMPILED_ONLY:
+            warnings.warn(
+                f"flash_attn.cute ships no precompiled kernels for {arch} with these sources, "
+                "Python, cutlass and tvm_ffi; compiling them as they are first used."
+            )
+        return None
+    return path
+
+
 class JITCache:
     """
-    In-memory cache for compiled functions.
+    In-memory cache for compiled functions, read through to the kernels the package ships
+    precompiled (PRECOMPILED_DIR). `name` is the cache's subdirectory there.
     """
 
-    def __init__(self):
+    def __init__(self, name: str | None = None):
         self.cache: dict[CompileKeyType, CallableFunction] = {}
+        self.name: str | None = name
 
     def __setitem__(self, key: CompileKeyType, fn: JitCompiledFunction) -> None:
         self.cache[key] = fn
 
     def __getitem__(self, key: CompileKeyType) -> CallableFunction:
+        if key not in self.cache:
+            self._load_precompiled(key)
         return self.cache[key]
 
     def __contains__(self, key: CompileKeyType) -> bool:
-        return key in self.cache
+        return key in self.cache or self._load_precompiled(key) is not None
 
     def get(self, key: CompileKeyType) -> CallableFunction | None:
         """The compiled function for key, or None; hashes key once (`in` then `[]` hash twice)."""
-        return self.cache.get(key)
+        fn = self.cache.get(key)
+        return fn if fn is not None else self._load_precompiled(key)
+
+    def _load_precompiled(self, key: CompileKeyType) -> CallableFunction | None:
+        """The kernel for key the package ships precompiled, kept in memory once loaded; None
+        if it ships none. With FLASH_ATTENTION_PRECOMPILED_ONLY, a kernel missing from an
+        architecture's shipped ones raises instead."""
+        path = _precompiled_path()
+        if path is None:
+            return None
+        obj_path = path / (self.name or "") / f"{_key_to_hash(key)}.o"
+        if not obj_path.exists():
+            if PRECOMPILED_ONLY:
+                raise RuntimeError(
+                    f"flash_attn.cute's {self.name} kernel is not precompiled for "
+                    f"{path.parent.name} (FLASH_ATTENTION_PRECOMPILED_ONLY=1; no {obj_path}): "
+                    f"{key}"
+                )
+            return None
+        fa_log(1, f"Loading precompiled function: {obj_path}")
+        fn = getattr(
+            cute.runtime.load_module(str(obj_path), enable_tvm_ffi=True),
+            JITPersistentCache.EXPORT_FUNCTION_PREFIX,
+        )
+        self.cache[key] = fn
+        return fn
 
     def clear(self) -> None:
         """
@@ -197,8 +260,8 @@ class JITPersistentCache(JITCache):
     EXPORT_FUNCTION_PREFIX = "func"
     LOCK_TIMEOUT_SECONDS = 15
 
-    def __init__(self, cache_path: Path):
-        super().__init__()
+    def __init__(self, cache_path: Path, name: str | None = None):
+        super().__init__(name)
         cache_path.mkdir(parents=True, exist_ok=True)
         self.cache_path: Path = cache_path
         # hashes of on-disk entries that failed to load: the export replaces them
@@ -306,7 +369,7 @@ class JITPersistentCache(JITCache):
             fa_log(1, f"Successfully exported compiled function to disk: {obj_path}")
 
     def _key_to_hash(self, key: CompileKeyType) -> str:
-        return hashlib.sha256(pickle.dumps(key)).hexdigest()
+        return _key_to_hash(key)
 
     def _lock_path(self, sha256_hex: str) -> Path:
         return self.cache_path / f"{sha256_hex}.lock"
@@ -336,10 +399,10 @@ def get_jit_cache(name: str | None = None) -> JITCache:
             if name:
                 path = path / name
             fa_log(1, f"Creating persistent JIT cache at {path}")
-            return JITPersistentCache(path)
+            return JITPersistentCache(path, name)
         except OSError as e:
             _warn_cache_unusable(e)
-            return JITCache()
+            return JITCache(name)
     else:
         fa_log(1, "Persistent cache disabled, using in-memory JIT cache")
-        return JITCache()
+        return JITCache(name)
