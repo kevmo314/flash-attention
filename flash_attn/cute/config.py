@@ -95,6 +95,10 @@ class FwdConfig:
     use_dynamic_varlen: bool = False
     lpt_global: bool = False
 
+    @property
+    def supports_sparse_kv_subtiles(self) -> bool:
+        return self.device_capacity in (8, 10, 11, 12)
+
 
 class FwdHeuristicInputs(NamedTuple):
     """Host metadata for config selection and validation.
@@ -279,14 +283,10 @@ def select_sm90_tile(
         return 128, tile_n, True, True
 
 
-def fit_sm90_tile_to_block_sparsity(
+def fit_tile_to_block_sparsity(
     tile_m: int, tile_n: int, sparse_block_size_q: int, sparse_block_size_kv: int
 ) -> tuple[int, int]:
-    """Shrink SM90 forward tiles to fit explicit sparse blocks.
-
-    Sparse Q blocks may span multiple M tiles, but SM90 requires tile_n to match the
-    sparse KV block. Unsupported sizes are rejected by normalize_block_sparse_config.
-    """
+    """Shrink forward tiles to fit explicit sparse blocks; normalization checks divisibility."""
     if sparse_block_size_q % tile_m != 0 and sparse_block_size_q % 64 == 0:
         tile_m = 64
     if sparse_block_size_kv < tile_n and sparse_block_size_kv % 16 == 0:
@@ -667,6 +667,24 @@ def validate_registers(config: "FwdConfig") -> None:
         raise ValueError(f"Register split {registers} exceeds 512 per thread (uses {budget})")
 
 
+# Per-CTA opt-in limit for the SM80-style forward on these architectures.
+_SM80_FWD_99KIB_ARCHS = (86, 89, 120, 121)
+_SM80_FWD_99KIB_SMEM_BYTES = 99 * 1024
+
+
+def sm80_fwd_smem_bytes(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> int:
+    """Dynamic SMEM bytes for the one-stage, 16-bit SM80-style forward launch."""
+    qk_row_bytes = inputs.head_dim_padded * 2
+    vo_row_bytes = inputs.head_dim_v_padded * 2
+    qkv_bytes = (
+        round_up(tile_m * qk_row_bytes, 1024)
+        + round_up(tile_n * qk_row_bytes, 1024)
+        + round_up(tile_n * vo_row_bytes, 1024)
+    )
+    # The epilogue reuses the allocation, but O can be larger than Q/K/V combined.
+    return max(qkv_bytes, tile_m * vo_row_bytes)
+
+
 def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool, bool]:
     """Resolve tile and SM90-specific flags before shape-dependent policies."""
     tile_m, tile_n, mma_pv_is_rs, intra_wg_overlap = 128, 128, False, False
@@ -681,16 +699,9 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.local,
                 inputs.sparse_q_block_size,
             )
-            if inputs.sparse_q_block_size is not None and inputs.sparse_kv_block_size is not None:
-                tile_m, tile_n = fit_sm90_tile_to_block_sparsity(
-                    tile_m,
-                    tile_n,
-                    inputs.sparse_q_block_size,
-                    inputs.sparse_kv_block_size,
-                )
         case 12:
             tile_n = 64 if inputs.head_dim > 64 else 128
-            # Tune equal-width heads only: O reuses Q storage in the epilogue.
+            # These tiles were tuned for equal-width heads.
             if (
                 inputs.dtype in ("torch.float16", "torch.bfloat16")
                 and inputs.head_dim == inputs.head_dim_v <= 256
@@ -702,6 +713,43 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 else:
                     tile_m, tile_n = 128, 64
 
+    if (
+        inputs.device_capacity in (8, 9, 12)
+        and inputs.sparse_q_block_size is not None
+        and inputs.sparse_kv_block_size is not None
+    ):
+        tile_m, tile_n = fit_tile_to_block_sparsity(
+            tile_m, tile_n, inputs.sparse_q_block_size, inputs.sparse_kv_block_size
+        )
+    # Flattened varlen metadata has one entry per Q tile and cannot split a Q block.
+    fixed_sparse_m = (
+        inputs.device_capacity in (8, 12)
+        and inputs.has_cu_seqlens_q
+        and inputs.sparse_q_block_size in (64, 128)
+        and inputs.sparse_kv_block_size is not None
+    )
+    if fixed_sparse_m:
+        tile_m = inputs.sparse_q_block_size
+    if (
+        inputs.device_arch in _SM80_FWD_99KIB_ARCHS
+        and sm80_fwd_smem_bytes(inputs, tile_m=tile_m, tile_n=tile_n) > _SM80_FWD_99KIB_SMEM_BYTES
+    ):
+        if fixed_sparse_m:
+            for n in range(tile_n - 16, 0, -16):
+                if (
+                    inputs.sparse_kv_block_size % n == 0
+                    and sm80_fwd_smem_bytes(inputs, tile_m=tile_m, tile_n=n)
+                    <= _SM80_FWD_99KIB_SMEM_BYTES
+                ):
+                    tile_n = n
+                    break
+        else:
+            # 64x64 fits up to 256 channels per head. Keep any smaller sparse tile.
+            tile_m, tile_n = min(tile_m, 64), min(tile_n, 64)
+    if inputs.device_capacity in (8, 12) and inputs.sparse_kv_block_size is not None:
+        # Every selected logical KV block must contain whole kernel tiles.
+        tile_n = math.gcd(tile_n, inputs.sparse_kv_block_size)
+    # Apply requests after fitting the default; validation rejects oversized explicit tiles.
     if inputs.requested_tile_m is not None:
         tile_m = inputs.requested_tile_m
     if inputs.requested_tile_n is not None:
@@ -1357,6 +1405,21 @@ class SwapABPolicy:
         """Whether SwapAB prepares per-sequence split counts and launches split-major."""
         return num_splits > 1 and self.per_sequence_splits(inputs)
 
+    def short_window_left(self, inputs: FwdHeuristicInputs) -> int | None:
+        """Return the left window bound if it spans at most ``split_min_blocks`` KV blocks.
+
+        The bound must hold even when the first visible key is not block-aligned.
+        Return None for unbounded or longer windows.
+        """
+        left = inputs.window_size_left
+        if (
+            inputs.local
+            and left is not None
+            and 0 <= left <= (self.split_min_blocks - 1) * self.tile_n
+        ):
+            return left
+        return None
+
     def select_num_splits(self, inputs: FwdHeuristicInputs) -> int:
         """Automatic split count; with per-sequence splits, the cap of the per-sequence counts."""
         seqlen_k = self.seqlen_k_capacity(inputs)
@@ -1366,6 +1429,12 @@ class SwapABPolicy:
             return 1
         if self.per_sequence_splits(inputs):
             grid_splits = ceil_div(self.grid_ctas_per_sm * inputs.num_sms, bh)
+            left = self.short_window_left(inputs)
+            if left is not None:
+                unsplit_ctas = min(inputs.total_q, inputs.batch_size) * inputs.num_heads_kv
+                if unsplit_ctas >= self.static_target_ctas(inputs):
+                    return 1
+                grid_splits = min(grid_splits, ceil_div(left + self.tile_n, self.tile_n))
             return max(1, min(self.max_splits, ceil_div(seqlen_k, self.tile_n), grid_splits))
         pow2_splits = 1 << (max(1, self.static_target_ctas(inputs) // bh).bit_length() - 1)
         return min(pow2_splits, self.max_splits, max(1, seqlen_k // self.min_tokens_per_split))
@@ -1940,13 +2009,18 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     ):
         raise ValueError(f"SM{capacity} forward does not expose SM90 MMA flags")
     if capacity not in (10, 11):
-        match capacity:
-            case 8 if inputs.page_size is not None:
-                raise ValueError("SM80 forward does not support paged KV")
-            case 9 if config.tile_m not in (64, 128, 192):
-                raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
-            case 12 if inputs.page_size is not None or inputs.use_block_sparsity:
-                raise ValueError("SM120 forward does not support paged KV or block sparsity")
+        if inputs.device_arch in _SM80_FWD_99KIB_ARCHS:
+            smem_bytes = sm80_fwd_smem_bytes(inputs, tile_m=config.tile_m, tile_n=config.tile_n)
+            if smem_bytes > _SM80_FWD_99KIB_SMEM_BYTES:
+                raise ValueError(
+                    f"SM{inputs.device_arch} forward needs {smem_bytes} bytes of shared memory; "
+                    f"SM{inputs.device_arch} provides {_SM80_FWD_99KIB_SMEM_BYTES}"
+                )
+        if capacity in (8, 12) and inputs.page_size is not None:
+            if inputs.head_dim % 8 or inputs.head_dim_v % 8:
+                raise ValueError("SM8x/SM12x paged KV requires head dimensions divisible by 8")
+        if capacity == 9 and config.tile_m not in (64, 128, 192):
+            raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
@@ -2523,6 +2597,11 @@ class BwdConfig:
         return self.pack_factor > 1
 
     @property
+    def hdim_multiple_of(self) -> int:
+        """Backward head-tile alignment; swapped SM90 dK/dV uses the 64-row WGMMA axis."""
+        return 64 if self.dKV_swapAB else 32
+
+    @property
     def num_wg(self) -> int:
         """SM90 MMA warp groups; the producer warp group is the remaining 128 threads."""
         return self.num_threads // 128 - 1
@@ -3070,6 +3149,57 @@ def select_sm90_bwd_tile(
 # fmt: on
 
 
+def fit_sm90_bwd_tile_to_block_sparsity(
+    fields: dict,
+    head_dim: int,
+    head_dim_v: int,
+    sparse_block_size_q: int,
+    sparse_block_size_kv: int,
+) -> dict:
+    """Shrink the SM90 backward tile fields to fit explicit sparse blocks.
+
+    As in the forward, sparse Q blocks may span multiple M tiles but tile_n must match the
+    sparse KV block. A smaller tile_n changes which GEMM dimension can sit on WGMMA's 64-row
+    M axis, so the swap and atom-layout flags follow the tile. Unsupported sizes are rejected
+    by normalize_block_sparse_config_bwd.
+    """
+    tile_m = fields["tile_m"]
+    if sparse_block_size_q % 64 != 0:
+        return fields
+    if sparse_block_size_q % tile_m != 0:
+        tile_m = 64
+
+    updates = {}
+    tile_n = sparse_block_size_kv
+    if 32 <= tile_n < fields["tile_n"] and tile_n % 16 == 0:
+        num_wg = fields["num_threads"] // 128 - 1
+        split_channels = all(ceil_div(d, 64) % num_wg == 0 for d in (head_dim, head_dim_v))
+        if (
+            not split_channels
+            and tile_n % 64 == 0
+            and fields["SdP_swapAB"]
+            and not fields["dKV_swapAB"]
+        ):
+            # Keep keys on WGMMA's 64-row axis.
+            updates.update(AtomLayoutMSdP=num_wg * 64 // tile_n, AtomLayoutNdKV=tile_n // 64)
+        elif split_channels or tile_n % (16 * num_wg) == 0:
+            # With swapped dK/dV, split channels when possible. Splitting keys instead
+            # requires a multiple of 16 keys per warp group for correct dK/dV.
+            tile_m = 64
+            updates.update(
+                SdP_swapAB=False,
+                AtomLayoutMSdP=1,
+                dKV_swapAB=True,
+                AtomLayoutNdKV=1 if split_channels else num_wg,
+            )
+        else:
+            return fields
+        updates["tile_n"] = tile_n
+    if tile_m != fields["tile_m"]:
+        updates.update(tile_m=tile_m, dQ_swapAB=False, AtomLayoutMdQ=1)
+    return fields | updates if updates else fields
+
+
 def select_sm100_bwd_registers(
     inputs: BwdHeuristicInputs, *, use_2cta_instrs: bool
 ) -> Sm100BwdRegisters:
@@ -3143,6 +3273,14 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                 V_in_regs=inputs.requested_V_in_regs,
                 spt=bwd_spt(inputs),
             )
+            if inputs.use_block_sparsity and inputs.sparse_block_size_kv is not None:
+                fields = fit_sm90_bwd_tile_to_block_sparsity(
+                    fields,
+                    inputs.head_dim,
+                    inputs.head_dim_v,
+                    bwd_sparse_q_block_size(inputs),
+                    inputs.sparse_block_size_kv,
+                )
             # Two MMA warp groups; with dQ_single_wg the one without dQ needs fewer registers.
             registers = (
                 Sm90BwdRegisters(mma=256, mma_no_dq=224, producer=24)
@@ -3289,8 +3427,7 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "
             f"{(config.num_stages_dO, config.num_stages_PdS)}"
         )
-    # Swapped dK/dV accumulators put head_dim on WGMMA's 64-row M axis.
-    hdim_multiple_of = 64 if config.dKV_swapAB else 16
+    hdim_multiple_of = config.hdim_multiple_of
     tile_hdim = round_up(inputs.head_dim, hdim_multiple_of)
     tile_hdimv = round_up(inputs.head_dim_v, hdim_multiple_of)
     num_wg_dQ = 1 if config.dQ_single_wg else num_wg
