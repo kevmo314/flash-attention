@@ -2,9 +2,16 @@
 # GPU generation, and attaches them to the release:
 #   FA2 (flash-attn)   -> SM80 (Ampere/Ada; SM80 SASS also runs on SM86/SM89)
 #   FA3 (flash-attn-3) -> SM90 (Hopper)
-#   FA4 (flash-attn-4) -> SM100+ (Blackwell); pure Python, JIT-compiled at runtime
-# FA2/FA3 are built for x86_64 and aarch64 in parallel. FA3 uses the torch stable
+#   FA4 (flash-attn-4) -> SM100+ (Blackwell), and on SM90 what FA3 lacks (gradients,
+#                         attention without a KV cache); Python, JIT-compiled at
+#                         runtime except for the kernels of
+#                         scripts/precompile_ninetyfive.py, which the wheel ships
+# All three are built for x86_64 and aarch64 in parallel. FA3 uses the torch stable
 # ABI, so its wheel is torch-version independent; FA2 is tied to TORCH_VERSION.
+# FA4's shipped kernels are tied to PYTHON_VERSION and FA4_PINS.
+#
+# A pull request builds and checks the FA4 wheels only (minutes, against hours),
+# and attaches them to the run instead of a release.
 
 name: Build ninetyfive wheels
 
@@ -17,6 +24,8 @@ on:
         description: "Release tag to build and upload to"
         required: true
         type: string
+  pull_request:
+    branches: [ninetyfive-wheels]
 
 permissions:
   contents: write
@@ -27,6 +36,11 @@ env:
   TORCH_INDEX: "https://download.pytorch.org/whl/cu130"
   CUDA_VERSION: "13.0.1"
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  # What the server runs FA4's kernels with (ninetyfive/server/uv.lock): a wheel's
+  # kernels are loaded only beside the cutlass and tvm_ffi they were compiled with.
+  FA4_PINS: >-
+    nvidia-cutlass-dsl[cu13]==4.8.0 apache-tvm-ffi==0.1.12 quack-kernels==0.6.5
+    https://github.com/kevmo314/tvm-ffi/releases/download/ninetyfive-wheels-2026-10-23/torch_c_dlpack_ext-0.1.5-py3-none-any.whl
 
 defaults:
   run:
@@ -35,6 +49,7 @@ defaults:
 jobs:
   build-cuda:
     name: ${{ matrix.lib }} (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     strategy:
@@ -123,8 +138,13 @@ jobs:
         run: gh release upload "${RELEASE_TAG}" dist/*.whl --clobber --repo "${GITHUB_REPOSITORY}"
 
   build-fa4:
-    name: fa4 (pure Python)
-    runs-on: ubuntu-22.04
+    name: fa4 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -134,23 +154,70 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip build wheel
+          python -m pip install --no-cache-dir "torch==${TORCH_VERSION}" --index-url "${TORCH_INDEX}"
+          python -m pip install --no-cache-dir ${FA4_PINS} einops typing_extensions
+          # quack-kernels 0.6.5 imports LayoutEnum from where cutlass 4.8 no longer has
+          # it: the fix of ninetyfive/server/patches/quack-kernels.patch.
+          python - <<'PY'
+          import importlib.util, pathlib
+          root = pathlib.Path(importlib.util.find_spec("quack").origin).parent
+          old = "from cutlass.utils import LayoutEnum"
+          new = "from cutlass.tensor_utils import LayoutEnum"
+          for name in ("copy_utils.py", "sm90_utils.py"):
+              src = (root / name).read_text()
+              fixed = src.replace(old + ", block_copy", new + "\nfrom cutlass.utils import block_copy")
+              fixed = fixed.replace(old + "\n", new + "\n")
+              assert fixed != src, f"Expected patch target not found in {name}"
+              (root / name).write_text(fixed)
+          PY
+          python -m pip install --no-deps -e flash_attn/cute
+          python -c "import sys, torch, cutlass, tvm_ffi; print(sys.version, torch.__version__, cutlass.__version__, tvm_ffi.__version__)"
+
+      - name: Precompile kernels
+        run: |
+          python -X gil=0 scripts/precompile_ninetyfive.py
+          du -sh flash_attn/cute/precompiled
 
       - name: Build wheel
         run: |
-          python -m pip install --upgrade pip build
           # flash-attn-4 versions itself from fa4-v* tags; pin it to this commit instead.
           export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLASH_ATTN_4="4.0.0+g$(git rev-parse --short HEAD)"
           python -m build --wheel --outdir dist flash_attn/cute
+          # The kernels' object files hold host code too: a wheel per machine type.
+          python -m wheel tags --platform-tag "linux_$(uname -m)" --remove dist/*.whl
           ls -la dist
+
+      - name: Check the wheel
+        run: |
+          python -m pip uninstall -y flash-attn-4
+          python -m pip install --no-deps dist/*.whl
+          # Every kernel loads from the installed wheel (not the checkout); none compiles.
+          cd "${RUNNER_TEMP}"
+          python -X gil=0 "${GITHUB_WORKSPACE}/scripts/precompile_ninetyfive.py" --check
+          # FLASH_ATTENTION_PRECOMPILED_ONLY: a kernel the wheel lacks (head dim 96)
+          # raises instead of compiling.
+          if CUTE_DSL_ARCH=sm_90a FLASH_ATTENTION_ARCH=sm_90a FLASH_ATTENTION_NUM_SMS=132 \
+            FLASH_ATTENTION_PRECOMPILED_ONLY=1 python -X gil=0 \
+            "${GITHUB_WORKSPACE}/scripts/precompile_ninetyfive.py" --worker 6 2 96 --check 2> missing.log
+          then
+            echo "FLASH_ATTENTION_PRECOMPILED_ONLY compiled a kernel"
+            exit 1
+          fi
+          grep "fwd kernel is not precompiled for sm_90a" missing.log
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fa4
+          name: fa4-${{ matrix.os }}
           path: dist/*.whl
 
       - name: Upload to release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${RELEASE_TAG}" dist/*.whl --clobber --repo "${GITHUB_REPOSITORY}"
