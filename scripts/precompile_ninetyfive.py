@@ -44,6 +44,14 @@ CONFIGS = {
     "Qwen3.5 35B-A3B": (16, 2, 256),
     "Qwen3.8 Flash-Next": (24, 2, 256),
     "Qwen3.5 122B-A10B and 397B-A17B": (32, 2, 256),
+    # ninetyfive's tests, which load these with FLASH_ATTENTION_PRECOMPILED_ONLY=1: their small
+    # models, and attention with a key/value head per query head at each head dim.
+    "Test models, head dim 32": (2, 1, 32),
+    "Test models, head dim 256": (14, 2, 256),
+    "No GQA, head dim 32": (4, 4, 32),
+    "No GQA, head dim 64": (4, 4, 64),
+    "No GQA, head dim 128": (4, 4, 128),
+    "No GQA, head dim 256": (4, 4, 256),
 }
 
 # The architectures ninetyfive runs FA4 on whose kernels are precompiled, each with the SM
