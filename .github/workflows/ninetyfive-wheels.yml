@@ -1,6 +1,9 @@
 # Builds the FlashAttention wheels ninetyfive dispatches between, one library per
 # GPU generation, and attaches them to the release:
-#   FA2 (flash-attn)   -> SM80 (Ampere/Ada; SM80 SASS also runs on SM86/SM89)
+#   FA2 (flash-attn)   -> SM80 (Ampere/Ada; SM80 SASS also runs on SM86/SM89), and
+#                         SM90, where ninetyfive's tests run it too: with SM80 code
+#                         alone the driver compiles FA2's PTX there on first use,
+#                         minutes per process
 #   FA3 (flash-attn-3) -> SM90 (Hopper)
 #   FA4 (flash-attn-4) -> SM100+ (Blackwell), and on SM90 what FA3 lacks (gradients,
 #                         attention without a KV cache); Python, JIT-compiled at
@@ -107,7 +110,7 @@ jobs:
           export NVCC_THREADS=1
           start=$(date +%s)
           if [ "${{ matrix.lib }}" = "fa2" ]; then
-            export FLASH_ATTN_CUDA_ARCHS="80"
+            export FLASH_ATTN_CUDA_ARCHS="80;90"
             python setup.py bdist_wheel --dist-dir=dist
             local_tag="cu130torch${TORCH_VERSION%.*}"
           else
