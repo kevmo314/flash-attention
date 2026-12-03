@@ -77,6 +77,7 @@ jobs:
           df -h /
 
       - name: Set up swap space
+        if: matrix.os != 'lupine'
         uses: pierotofy/set-swap-space@v1.0
         with:
           swap-size-gb: 10
@@ -106,9 +107,13 @@ jobs:
         id: build
         run: |
           export FLASH_ATTENTION_FORCE_BUILD=TRUE
-          # 4 vCPU / 16 GB runners: more parallel nvcc jobs run out of memory.
-          export MAX_JOBS=2
-          export NVCC_THREADS=1
+          # 4 vCPU / 16 GB runners: more parallel nvcc jobs run out of memory. Lupine
+          # (121 CPUs, 1 TB) runs half as many jobs as CPUs, two nvcc threads each.
+          if [ "${{ matrix.os }}" = "lupine" ]; then
+            export MAX_JOBS=$(( $(nproc) / 2 )) NVCC_THREADS=2
+          else
+            export MAX_JOBS=2 NVCC_THREADS=1
+          fi
           start=$(date +%s)
           if [ "${{ matrix.lib }}" = "fa2" ]; then
             export FLASH_ATTN_CUDA_ARCHS="80;90"
