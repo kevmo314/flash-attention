@@ -1009,7 +1009,9 @@ class FlashAttentionForwardSm100:
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(softmax_scale, self.score_mod)
         window_size_left = Int32(window_size_left) if window_size_left is not None else None
         window_size_right = Int32(window_size_right) if window_size_right is not None else None
-        fastdiv_mods = utils.compute_fastdiv_mods(mQ, mK, self.qhead_per_kvhead, self.pack_gqa, aux_data.tensors, mPageTable)
+        fastdiv_mods = None
+        if const_expr(self.mask_mod is not None):
+            fastdiv_mods = utils.compute_fastdiv_mods(mQ, mK, self.qhead_per_kvhead, self.pack_gqa, aux_data.tensors, mPageTable)
 
         head_divmod = None
         if cutlass.const_expr(self.pack_gqa):
@@ -1935,6 +1937,7 @@ class FlashAttentionForwardSm100:
                     self.head_dim_v_padded,
                     num_load_threads,
                     mK.element_type,
+                    same_hdim_kv=self.same_hdim_kv,
                 )
                 tKsK, tKgK = None, None
                 tVsV, tVgV = None, None
@@ -2741,6 +2744,8 @@ class FlashAttentionForwardSm100:
             mask_fn = partial(
                 mask.apply_mask_sm100,
                 mask_mod=mask_mod,
+                # Sparse traversal overrides this for interior Q tiles.
+                check_q_boundary=True,
                 fastdiv_mods=fastdiv_mods,
                 head_divmod=head_divmod,
                 **shared_mask_kwargs,
@@ -2824,7 +2829,6 @@ class FlashAttentionForwardSm100:
                 m_block=self._q_block(work_m, stage),
                 seqlen=seqlen,
                 aux_data=aux_data,
-                fastdiv_mods=fastdiv_mods,
                 head_divmod=head_divmod,
             )
 
@@ -3026,7 +3030,6 @@ class FlashAttentionForwardSm100:
         m_block: Int32,
         seqlen,
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=(None, None),
         head_divmod=None,
         mask_fn: Optional[Callable] = None,
         is_first: bool = False,
@@ -3073,24 +3076,33 @@ class FlashAttentionForwardSm100:
             cute.arch.fence_view_async_tmem_load()
             pipeline_sf_overlap.consumer_release_w_index(1 - stage)
         # tSrS_t2r = copy_utils.load_t2r(thr_tmem_load, tScS_shape, tStS_t2r)
-        if cutlass.const_expr(self.score_mod is not None):
-            self.apply_score_mod(
-                tSrS_t2r,
-                thr_tmem_load,
-                thr_mma_qk,
-                batch_idx,
-                head_idx,
-                m_block,
-                n_block,
-                softmax,
-                seqlen,
-                aux_data,
-                fastdiv_mods,
-                head_divmod,
-            )
-
-        if const_expr(mask_fn is not None):
-            mask_fn(tSrS_t2r, n_block=n_block)
+        # A dummy tile advances the pipeline but has no valid auxiliary callback indices.
+        check_empty = const_expr(
+            aux_data.tensors is not None
+            and (self.score_mod is not None or self.mask_mod is not None)
+            and (self.use_block_sparsity or (is_first and not self.is_split_kv))
+        )
+        valid = (n_block >= 0 and seqlen.seqlen_q > 0 and seqlen.seqlen_k > 0) if check_empty else True
+        if const_expr(self.mask_mod is None) or valid:
+            if const_expr(self.score_mod is not None):
+                self.apply_score_mod(
+                    tSrS_t2r,
+                    thr_tmem_load,
+                    thr_mma_qk,
+                    batch_idx,
+                    head_idx,
+                    m_block,
+                    n_block,
+                    softmax,
+                    seqlen,
+                    aux_data,
+                    head_divmod,
+                    valid=valid if const_expr(self.mask_mod is None) else True,
+                )
+            if const_expr(mask_fn is not None):
+                mask_fn(tSrS_t2r, n_block=n_block)
+        else:
+            tSrS_t2r.fill(-Float32.inf)
         # Masked iterations reduce over post-mask values in software.
         if const_expr(self.use_ldred_rowmax and mask_fn is None):
             row_max, acc_scale = softmax.update_row_max_precomputed(hw_row_max, is_first)
@@ -4173,8 +4185,8 @@ class FlashAttentionForwardSm100:
         softmax,
         seqlen: SeqlenInfoQK,
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=(None, None),
         head_divmod=None,
+        valid=True,
     ):
         """Apply score modification for SM100 (constant q_idx)."""
         # Prepare index tensor with extra partition
@@ -4195,10 +4207,6 @@ class FlashAttentionForwardSm100:
             q_idx_logical, head_offset = divmod(q_physical, head_divmod)
             head_idx = head_idx * self.qhead_per_kvhead + head_offset
 
-        if cutlass.const_expr(aux_data.tensors is not None):
-            seqlen_q_divmod, _ = fastdiv_mods
-            q_idx_logical = utils.clamp_index(q_idx_logical, seqlen_q_divmod)
-
         apply_score_mod_inner(
             tSrS_t2r,
             tScS_t2r,
@@ -4209,9 +4217,9 @@ class FlashAttentionForwardSm100:
             self.score_vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info=seqlen,
             constant_q_idx=q_idx_logical,
+            valid=valid,
             qhead_per_kvhead=self.qhead_per_kvhead if cutlass.const_expr(self.pack_gqa) else 1,
         )
 

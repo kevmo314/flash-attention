@@ -35,14 +35,14 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.14t"
-  TORCH_VERSION: "2.10.0"
+  TORCH_VERSION: "2.14.1"
   TORCH_INDEX: "https://download.pytorch.org/whl/cu130"
-  CUDA_VERSION: "13.0.1"
+  CUDA_VERSION: "13.0.3"
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
   # What the server runs FA4's kernels with (ninetyfive/server/uv.lock): a wheel's
   # kernels are loaded only beside the cutlass and tvm_ffi they were compiled with.
   FA4_PINS: >-
-    nvidia-cutlass-dsl[cu13]==4.8.0 apache-tvm-ffi==0.1.12 quack-kernels==0.6.5
+    nvidia-cutlass-dsl[cu13]==4.9.0 apache-tvm-ffi==0.1.12 quack-kernels==0.6.5
     https://github.com/kevmo314/tvm-ffi/releases/download/ninetyfive-wheels-2026-10-23/torch_c_dlpack_ext-0.1.5-py3-none-any.whl
 
 defaults:
