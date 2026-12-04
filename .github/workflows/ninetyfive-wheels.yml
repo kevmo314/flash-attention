@@ -107,11 +107,9 @@ jobs:
         id: build
         run: |
           export FLASH_ATTENTION_FORCE_BUILD=TRUE
-          # 4 vCPU / 16 GB runners: more parallel nvcc jobs run out of memory. Lupine
-          # (121 CPUs, 1 TB) runs half as many jobs as CPUs, two nvcc threads each.
-          if [[ "${{ matrix.os }}" == lupine* ]]; then
-            export MAX_JOBS=$(( $(nproc) / 2 )) NVCC_THREADS=2
-          else
+          # GitHub's 4 vCPU / 16 GB runners: more parallel nvcc jobs run out of memory.
+          # Lupine runners keep setup.py's own defaults.
+          if [[ "${{ matrix.os }}" != lupine* ]]; then
             export MAX_JOBS=2 NVCC_THREADS=1
           fi
           start=$(date +%s)
